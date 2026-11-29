@@ -1039,6 +1039,21 @@ inline std::string sixel_encode(const Pixel* base, int stride, int w, int h) {
 
 }  // namespace detail
 
+namespace detail {
+// A colour given as hue, lightness and saturation the DEC way (hue 0 to 359 puts blue at 0, red at 120, green at 240; the others 0 to 100).
+inline Pixel dec_hls(int h, int l, int s) {
+    const double hh = std::fmod((double)h + 240.0, 360.0) / 360.0, ll = std::min(std::max(l, 0), 100) / 100.0, ss = std::min(std::max(s, 0), 100) / 100.0;
+    const double q = ll < 0.5 ? ll * (1 + ss) : ll + ss - ll * ss, p = 2 * ll - q;
+    auto channel = [&](double t) {
+        if (t < 0) t += 1;
+        if (t > 1) t -= 1;
+        double v = t < 1.0 / 6 ? p + (q - p) * 6 * t : t < 0.5 ? q : t < 2.0 / 3 ? p + (q - p) * (2.0 / 3 - t) * 6 : p;
+        return (uint8_t)std::lround(std::min(std::max(v, 0.0), 1.0) * 255);
+    };
+    return Pixel{channel(hh + 1.0 / 3), channel(hh), channel(hh - 1.0 / 3), 255};
+}
+}  // namespace detail
+
 // ---------------------------------------------------------------- reading Sixel
 //
 // sixel_decode makes a Raster from the data of a Sixel picture: what follows "ESC P Ps ; Ps ; Ps q", up to the string terminator.
@@ -1088,17 +1103,7 @@ inline bool sixel_decode(std::string_view data, int p2, Raster& out, const Sixel
         return (int)v;
     };
 
-    auto from_hls = [](int h, int l, int s) {  // the DEC hue puts blue at 0, red at 120, green at 240
-        const double hh = std::fmod((double)h + 240.0, 360.0) / 360.0, ll = std::min(std::max(l, 0), 100) / 100.0, ss = std::min(std::max(s, 0), 100) / 100.0;
-        const double q = ll < 0.5 ? ll * (1 + ss) : ll + ss - ll * ss, p = 2 * ll - q;
-        auto channel = [&](double t) {
-            if (t < 0) t += 1;
-            if (t > 1) t -= 1;
-            double v = t < 1.0 / 6 ? p + (q - p) * 6 * t : t < 0.5 ? q : t < 2.0 / 3 ? p + (q - p) * (2.0 / 3 - t) * 6 : p;
-            return (uint8_t)std::lround(std::min(std::max(v, 0.0), 1.0) * 255);
-        };
-        return Pixel{channel(hh + 1.0 / 3), channel(hh), channel(hh - 1.0 / 3), 255};
-    };
+    auto from_hls = [](int h, int l, int s) { return detail::dec_hls(h, l, s); };
 
     int colour = 0, x = 0, band = 0;           // the current register, the graphics cursor's column, and its band (rows 6 * band ...)
     size_t i = 0;
@@ -1197,6 +1202,437 @@ inline bool sixel_decode(std::string_view data, int p2, Raster& out, const Sixel
     }
     out = std::move(r);
     return true;
+}
+
+// ---------------------------------------------------------------- reading ReGIS
+//
+// regis_decode reads the data of a ReGIS string (what follows "ESC P Ps p", up to the string terminator) and draws it on a
+// RegisLayer: the pixels it draws, and the pixels it erases. It does not keep a picture of its own, so whoever calls it
+// decides what the pixels are drawn on (the emulator in vtmux puts them on the pictures of the cells they fall in).
+//
+// What it understands, the core of ReGIS: P (position, absolute or relative), V (vectors, a dot with V[]), C (circles
+// round the position through a point, round a point through the position with (C), arcs with (A n), a negative n
+// going clockwise), F (filled polygons F(V(B)[..](E)) and filled circles F(C[..])), W (write: V, R and C draw, E erases,
+// I picks a colour by number or letter, the rest is ignored: lines are always solid), and S (S(E) erases the screen, S(M)
+// sets the colour map, S(A) the size of the coordinates, which here are pixels from the top left). Text, loaded
+// character sets, macrographs and reports are skipped without harm, and so is anything it does not know; a position off the
+// layer is not drawn.
+//
+// The drawing state (position, write mode, colour, colour map) lives in a RegisState that the caller keeps between strings:
+// "ESC P 1 p" and "ESC P 3 p" start over (p1 of 1 or 3); 0 and 2 go on from where the last string stopped.
+struct RegisLayer {
+    int w = 0, h = 0;
+    std::vector<Pixel> px;                    // w * h: the pixels drawn (a of 255), others have a of 0
+    std::vector<unsigned char> erased;        // w * h: 1 where erased (and not drawn since)
+    bool erase_all = false;                   // S(E) came: everything that was on the screen is gone (what was drawn after it is in px)
+    int x0 = 0, y0 = 0, x1 = -1, y1 = -1;     // the box of pixels touched (x1 < x0: none)
+
+    void init(int W, int H) {
+        w = W > 0 ? W : 0;
+        h = H > 0 ? H : 0;
+        px.assign((size_t)w * h, Pixel());
+        erased.assign((size_t)w * h, 0);
+        erase_all = false;
+        x0 = y0 = 0; x1 = y1 = -1;
+    }
+    bool touched() const { return erase_all || x1 >= x0; }
+    // Forget what was drawn (only the box that was touched is cleared, so a big layer used again and again is cheap).
+    void clear() {
+        for (int y = y0; y <= y1; y++)
+            for (int x = x0; x <= x1; x++) { px[(size_t)y * w + x] = Pixel(); erased[(size_t)y * w + x] = 0; }
+        erase_all = false;
+        x0 = y0 = 0; x1 = y1 = -1;
+    }
+    bool inside(int x, int y) const { return x >= 0 && y >= 0 && x < w && y < h; }
+    void touch(int x, int y) {
+        if (x1 < x0) { x0 = x1 = x; y0 = y1 = y; return; }
+        x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+    }
+    void draw(int x, int y, Pixel p) {
+        if (!inside(x, y)) return;
+        px[(size_t)y * w + x] = p;
+        erased[(size_t)y * w + x] = 0;
+        touch(x, y);
+    }
+    void erase(int x, int y) {
+        if (!inside(x, y)) return;
+        px[(size_t)y * w + x] = Pixel();
+        erased[(size_t)y * w + x] = 1;
+        touch(x, y);
+    }
+};
+
+struct RegisState {
+    long x = 0, y = 0;                        // the position
+    bool erase = false;                       // W(E): what is drawn erases
+    int colour = 7;                           // the colour of what is drawn: a number of the map
+    Pixel map[16];                            // the colour map: the VT340's sixteen to start with
+    RegisState() { reset(); }
+    void reset() {
+        static const int vt340[16][3] = {{0, 0, 0}, {20, 20, 80}, {80, 13, 13}, {20, 80, 20}, {80, 20, 80}, {20, 80, 80}, {80, 80, 20}, {80, 80, 80},
+                                         {26, 26, 26}, {33, 33, 60}, {60, 26, 26}, {33, 60, 33}, {60, 33, 60}, {33, 60, 60}, {60, 60, 33}, {100, 100, 100}};
+        for (int i = 0; i < 16; i++) map[i] = Pixel{(uint8_t)(vt340[i][0] * 255 / 100), (uint8_t)(vt340[i][1] * 255 / 100), (uint8_t)(vt340[i][2] * 255 / 100), 255};
+        x = y = 0;
+        erase = false;
+        colour = 7;
+    }
+};
+
+namespace detail {
+
+class RegisReader {
+public:
+    RegisReader(std::string_view s, RegisState& st, RegisLayer& layer, bool filling = false) : s_(s), st_(st), layer_(layer), filling_(filling) {}
+
+    void run() {
+        while (more()) {
+            skip_space();
+            if (!more()) break;
+            const char c = upper(s_[i_++]);
+            switch (c) {
+                case ';': break;
+                case 'P': positions(); break;
+                case 'V': vectors(); break;
+                case 'C': circle(); break;
+                case 'F': fill(); break;
+                case 'W': write(); break;
+                case 'S': screen(); break;
+                case 'L': while (more() && s_[i_] != ';') i_++; break;               // loaded characters: a long run of hex digits
+                case '@': macrograph(); break;
+                default: skip_arguments(); break;                                      // T, R and what is not known
+            }
+        }
+        if (filling_ && fill_points_.size() >= 3) fill_polygon(fill_points_);
+    }
+
+private:
+    std::string_view s_;
+    size_t i_ = 0;
+    RegisState& st_;
+    RegisLayer& layer_;
+    bool filling_;
+    std::vector<std::pair<long, long>> fill_points_;
+
+    static constexpr long LIMIT = 1000000000;
+    static constexpr size_t MAX_CORNERS = 4096;
+
+    static char upper(char c) { return c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c; }
+    bool more() const { return i_ < s_.size(); }
+    char peek() const { return i_ < s_.size() ? s_[i_] : '\0'; }
+    void skip_space() { while (more() && (s_[i_] == ' ' || s_[i_] == '\n' || s_[i_] == '\r' || s_[i_] == '\t')) i_++; }
+
+    // ---- coordinates
+    struct Coord { bool has = false, relative = false; long v = 0; };
+    Coord coord() {
+        Coord c;
+        skip_space();
+        if (peek() == '+' || peek() == '-') { c.relative = true; c.has = true; c.v = 0; }
+        const bool neg = peek() == '-';
+        if (c.relative) i_++;
+        bool digits = false;
+        long v = 0;
+        while (more() && s_[i_] >= '0' && s_[i_] <= '9') { v = std::min(LIMIT, v * 10 + (s_[i_] - '0')); i_++; digits = true; }
+        if (peek() == '.') { i_++; while (more() && s_[i_] >= '0' && s_[i_] <= '9') i_++; }
+        if (digits) { c.has = true; c.v = neg ? -v : v; }
+        else if (c.relative) c.v = 0;
+        return c;
+    }
+    // [x,y] with either part left out; false if there is no [ next
+    bool position(long& x, long& y, bool& empty) {
+        skip_space();
+        if (peek() != '[') return false;
+        i_++;
+        const Coord cx = coord();
+        Coord cy;
+        skip_space();
+        if (peek() == ',') { i_++; cy = coord(); }
+        skip_space();
+        while (more() && s_[i_] != ']') i_++;                                          // anything else in it is not understood
+        if (more()) i_++;
+        empty = !cx.has && !cy.has;
+        x = cx.has ? (cx.relative ? clamp(st_.x + cx.v) : cx.v) : st_.x;
+        y = cy.has ? (cy.relative ? clamp(st_.y + cy.v) : cy.v) : st_.y;
+        return true;
+    }
+    static long clamp(long v) { return std::max(-LIMIT, std::min(LIMIT, v)); }
+
+    // ---- skipping what is not understood
+    // What follows an option letter inside a group: a number, a group, a bracket pair.
+    static void skip_value(std::string_view s, size_t& k) {
+        while (k < s.size()) {
+            const char c = s[k];
+            if (c == '(') {
+                int depth = 0;
+                while (k < s.size()) { depth += s[k] == '(' ? 1 : s[k] == ')' ? -1 : 0; k++; if (depth == 0) break; }
+            } else if (c == '[') {
+                while (k < s.size() && s[k] != ']') k++;
+                if (k < s.size()) k++;
+            } else if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') {
+                k++;
+            } else {
+                break;
+            }
+        }
+    }
+    // A group: at (, to the matching ), with quotes and nested groups inside; returns what is inside.
+    std::string_view group() {
+        skip_space();
+        if (peek() != '(') return std::string_view();
+        const size_t start = ++i_;
+        int depth = 1;
+        char quote = 0;
+        while (more()) {
+            const char c = s_[i_];
+            if (quote) { if (c == quote) quote = 0; }
+            else if (c == '\'' || c == '"') quote = c;
+            else if (c == '(') depth++;
+            else if (c == ')' && --depth == 0) break;
+            i_++;
+        }
+        const std::string_view inner = s_.substr(start, i_ - start);
+        if (more()) i_++;
+        return inner;
+    }
+    // The arguments of a command that is not understood: groups, positions, quoted text and numbers, up to the next command.
+    void skip_arguments() {
+        for (;;) {
+            skip_space();
+            if (!more()) return;
+            const char c = s_[i_];
+            if (c == '(') group();
+            else if (c == '[') { while (more() && s_[i_] != ']') i_++; if (more()) i_++; }
+            else if (c == '\'' || c == '"') { i_++; while (more() && s_[i_] != c) i_++; if (more()) i_++; }
+            else if ((c >= '0' && c <= '9') || c == ',' || c == '+' || c == '-' || c == '.') i_++;
+            else return;
+        }
+    }
+    void macrograph() {
+        if (peek() == ':') {                                                           // a definition runs to "@;" and is not run
+            const size_t end = s_.find("@;", i_);
+            i_ = end == std::string_view::npos ? s_.size() : end + 2;
+        } else if (more()) {
+            i_++;                                                                      // @A (run it), @. (clear them): nothing is kept
+        }
+    }
+
+    // ---- drawing
+    Pixel ink() const { return st_.map[st_.colour & 15]; }
+    void dot(long x, long y) {
+        if (x < 0 || y < 0 || x >= layer_.w || y >= layer_.h) return;
+        if (st_.erase) layer_.erase((int)x, (int)y); else layer_.draw((int)x, (int)y, ink());
+    }
+    // A line, drawn the same wherever it is cut: only the steps that fall on the layer are visited.
+    void line(long x0, long y0, long x1, long y1) {
+        const long dx = x1 - x0, dy = y1 - y0;
+        const long n = std::max(std::labs(dx), std::labs(dy));
+        if (n == 0) { dot(x0, y0); return; }
+        // the range of steps whose x and y are inside the layer
+        double lo = 0, hi = (double)n;
+        auto cut = [&](long from, long delta, long size) {
+            if (delta == 0) { if (from < 0 || from >= size) hi = -1; return; }
+            const double a = (double)(0 - from) / (double)delta * n, b = (double)(size - 1 - from) / (double)delta * n;
+            lo = std::max(lo, std::min(a, b) - 1);
+            hi = std::min(hi, std::max(a, b) + 1);
+        };
+        cut(x0, dx, layer_.w);
+        cut(y0, dy, layer_.h);
+        if (hi < lo) return;
+        const long k0 = std::max(0L, (long)std::floor(lo)), k1 = std::min(n, (long)std::ceil(hi));
+        for (long k = k0; k <= k1; k++) dot(x0 + (long)std::llround((double)dx * (double)k / (double)n), y0 + (long)std::llround((double)dy * (double)k / (double)n));
+    }
+    void fill_polygon(const std::vector<std::pair<long, long>>& v) {
+        long ymin = v[0].second, ymax = v[0].second;
+        for (const auto& p : v) { ymin = std::min(ymin, p.second); ymax = std::max(ymax, p.second); }
+        std::vector<double> xs;
+        for (long y = std::max(0L, ymin); y <= std::min(ymax, (long)layer_.h - 1); y++) {
+            xs.clear();
+            for (size_t i = 0; i < v.size(); i++) {
+                const auto a = v[i], b = v[(i + 1) % v.size()];
+                if ((a.second <= y && b.second > y) || (b.second <= y && a.second > y))
+                    xs.push_back((double)a.first + (double)(y - a.second) * (double)(b.first - a.first) / (double)(b.second - a.second));
+            }
+            std::sort(xs.begin(), xs.end());
+            for (size_t i = 0; i + 1 < xs.size(); i += 2) {
+                const long from = std::max(0L, (long)std::ceil(xs[i] - 1e-9)), to = std::min((long)layer_.w - 1, (long)std::floor(xs[i + 1] + 1e-9));
+                for (long x = from; x <= to; x++) dot(x, y);
+            }
+        }
+        for (size_t i = 0; i < v.size(); i++) line(v[i].first, v[i].second, v[(i + 1) % v.size()].first, v[(i + 1) % v.size()].second);
+    }
+    void disc(long cx, long cy, long r) {
+        r = std::min(r, 100000L);
+        for (long y = std::max(cy - r, 0L); y <= std::min(cy + r, (long)layer_.h - 1); y++) {
+            const long dy = y - cy;
+            for (long x = std::max(cx - r, 0L); x <= std::min(cx + r, (long)layer_.w - 1); x++) {
+                const long dx = x - cx;
+                if (dx * dx + dy * dy <= r * r + r) dot(x, y);
+            }
+        }
+    }
+
+    // ---- the commands
+    void positions() {                                                                  // P: move
+        long x, y; bool empty;
+        while (position(x, y, empty)) { if (!empty) { st_.x = x; st_.y = y; } }
+    }
+    void vectors() {
+        for (;;) {
+            skip_space();
+            if (peek() == '(') { group(); continue; }                                   // V(B), V(E), V(W(..)): nothing to do here
+            long x, y; bool empty;
+            if (!position(x, y, empty)) return;
+            if (filling_) {
+                if (fill_points_.empty()) fill_points_.push_back({st_.x, st_.y});
+                if (!empty && fill_points_.size() < MAX_CORNERS) fill_points_.push_back({x, y});
+            } else if (empty) {
+                dot(st_.x, st_.y);
+            } else {
+                line(st_.x, st_.y, x, y);
+                st_.x = x; st_.y = y;
+            }
+        }
+    }
+    void circle() {
+        bool centred = false, arc = false;
+        double sweep = 360;
+        while (peek() == '(' || peek() == ' ') {
+            skip_space();
+            if (peek() != '(') break;
+            const std::string_view inner = group();
+            for (size_t k = 0; k < inner.size(); k++) {
+                const char c = upper(inner[k]);
+                if (c == 'C') centred = true;
+                else if (c == 'A') {                                                    // A and a number of degrees: negative is clockwise
+                    arc = true;
+                    size_t m = k + 1;
+                    bool neg = false;
+                    if (m < inner.size() && (inner[m] == '-' || inner[m] == '+')) { neg = inner[m] == '-'; m++; }
+                    double v = 0;
+                    bool any = false;
+                    while (m < inner.size() && inner[m] >= '0' && inner[m] <= '9') { v = std::min(1e6, v * 10 + (inner[m] - '0')); m++; any = true; }
+                    if (any) sweep = neg ? v : -v;
+                    k = m - 1;
+                }
+            }
+        }
+        long x, y; bool empty;
+        if (!position(x, y, empty) || empty) return;
+        // the centre and a point on the circle
+        const long cx = centred ? x : st_.x, cy = centred ? y : st_.y, px = centred ? st_.x : x, py = centred ? st_.y : y;
+        const double r = std::hypot((double)(px - cx), (double)(py - cy));
+        if (filling_) { disc(cx, cy, (long)std::llround(r)); return; }
+        if (r > 100000) return;
+        if (!arc) sweep = 360;
+        const double a0 = std::atan2((double)(py - cy), (double)(px - cx));
+        const double total = std::fabs(sweep) * 3.14159265358979 / 180;
+        const int steps = (int)std::min(20000.0, std::max(8.0, std::ceil(total * std::max(r, 1.0))));
+        const double dir = sweep < 0 ? -1.0 : 1.0;
+        long lx = px, ly = py;
+        for (int k = 1; k <= steps; k++) {
+            const double a = a0 + dir * total * k / steps;
+            const long nx = cx + (long)std::llround(r * std::cos(a)), ny = cy + (long)std::llround(r * std::sin(a));
+            line(lx, ly, nx, ny);
+            lx = nx; ly = ny;
+        }
+    }
+    void fill() {
+        const std::string_view inner = group();
+        if (inner.empty()) return;
+        RegisReader(inner, st_, layer_, true).run();
+    }
+    void write() {
+        const std::string_view inner = group();
+        size_t k = 0;
+        while (k < inner.size()) {
+            const char c = upper(inner[k++]);
+            if (c == 'V' || c == 'R' || c == 'C') st_.erase = false;
+            else if (c == 'E') st_.erase = true;
+            else if (c == 'I') {                                                        // a number, or a letter in brackets
+                if (k < inner.size() && inner[k] == '(') {
+                    const size_t close = inner.find(')', k);
+                    const char name = k + 1 < inner.size() ? upper(inner[k + 1]) : '\0';
+                    const char* names = "DBRGMCYW";
+                    const char* at = name ? std::strchr(names, name) : nullptr;
+                    if (at && *at) st_.colour = (int)(at - names);
+                    k = close == std::string_view::npos ? inner.size() : close + 1;
+                } else {
+                    int v = 0;
+                    bool any = false;
+                    while (k < inner.size() && inner[k] >= '0' && inner[k] <= '9') { v = std::min(1000, v * 10 + (inner[k] - '0')); k++; any = true; }
+                    if (any && v < 16) st_.colour = v;
+                }
+            } else if (c == ',' || c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+            } else {                                                                    // P (pattern), S, M, N and the like: lines stay solid
+                skip_value(inner, k);
+            }
+        }
+    }
+    void screen() {
+        const std::string_view inner = group();
+        size_t k = 0;
+        auto spaces = [&]() { while (k < inner.size() && (inner[k] == ' ' || inner[k] == '\n' || inner[k] == '\r' || inner[k] == '\t' || inner[k] == ',')) k++; };
+        auto number = [&](int& out) {
+            bool any = false;
+            int v = 0;
+            while (k < inner.size() && inner[k] >= '0' && inner[k] <= '9') { v = std::min(100000, v * 10 + (inner[k] - '0')); k++; any = true; }
+            out = v;
+            return any;
+        };
+        while (k < inner.size()) {
+            spaces();
+            if (k >= inner.size()) break;
+            const char c = upper(inner[k++]);
+            if (c == 'E') {                                                             // erase the screen
+                layer_.clear();
+                layer_.erase_all = true;
+            } else if (c == 'M') {                                                      // the colour map: n(AH..L..S..) n(R..G..B..) n(letter)
+                for (;;) {
+                    spaces();
+                    int n;
+                    if (!number(n)) break;
+                    if (k >= inner.size() || inner[k] != '(') continue;
+                    const size_t close = inner.find(')', k);
+                    const std::string_view spec = inner.substr(k + 1, (close == std::string_view::npos ? inner.size() : close) - k - 1);
+                    k = close == std::string_view::npos ? inner.size() : close + 1;
+                    if (n < 0 || n > 15) continue;
+                    int h = -1, l = -1, s = -1, r = -1, g = -1, b = -1;
+                    char only = 0;
+                    int letters = 0;
+                    for (size_t m = 0; m < spec.size(); m++) {
+                        const char d = upper(spec[m]);
+                        if (d < 'A' || d > 'Z') continue;
+                        letters++;
+                        only = d;
+                        size_t e = m + 1;
+                        int v = 0;
+                        bool any = false;
+                        while (e < spec.size() && spec[e] >= '0' && spec[e] <= '9') { v = std::min(1000, v * 10 + (spec[e] - '0')); e++; any = true; }
+                        if (!any) continue;
+                        if (d == 'H') h = v; else if (d == 'L') l = v; else if (d == 'S') s = v;
+                        else if (d == 'R') r = v; else if (d == 'G') g = v; else if (d == 'B') b = v;
+                        m = e - 1;
+                    }
+                    if (h >= 0 || l >= 0 || s >= 0) st_.map[n] = detail::dec_hls(std::max(h, 0), std::max(l, 0), std::max(s, 0));
+                    else if (r >= 0 || g >= 0 || b >= 0)
+                        st_.map[n] = Pixel{(uint8_t)(std::min(std::max(r, 0), 100) * 255 / 100), (uint8_t)(std::min(std::max(g, 0), 100) * 255 / 100), (uint8_t)(std::min(std::max(b, 0), 100) * 255 / 100), 255};
+                    else if (letters == 1) {                                            // one letter: a colour of the first eight
+                        const char* names = "DBRGMCYW";
+                        const char* at = std::strchr(names, only);
+                        if (at && *at) { const RegisState fresh; st_.map[n] = fresh.map[at - names]; }
+                    }
+                }
+            } else {                                                                    // A (the size: the coordinates are pixels), I, T, H...: not needed
+                skip_value(inner, k);
+            }
+        }
+    }
+};
+
+}  // namespace detail
+
+inline void regis_decode(std::string_view data, int p1, RegisState& state, RegisLayer& layer) {
+    if (p1 == 1 || p1 == 3) state.reset();
+    detail::RegisReader(data, state, layer).run();
 }
 
 // ---------------------------------------------------------------- the display: pictures onto the terminal
