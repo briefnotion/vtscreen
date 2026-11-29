@@ -1218,8 +1218,9 @@ inline bool sixel_decode(std::string_view data, int p2, Raster& out, const Sixel
 // character sets, macrographs and reports are skipped without harm, and so is anything it does not know; a position off the
 // layer is not drawn.
 //
-// The drawing state (position, write mode, colour, colour map) lives in a RegisState that the caller keeps between strings:
-// "ESC P 1 p" and "ESC P 3 p" start over (p1 of 1 or 3); 0 and 2 go on from where the last string stopped.
+// The drawing state lives in a RegisState that the caller keeps between strings. "ESC P 1 p" and "ESC P 3 p" (p1 of 1 or 3) start the
+// position, the write mode and the colour over; 0 and 2 go on from where the last string stopped. The colour map is not touched by either:
+// a program that sets it once (as vtpen's writer does) finds it as it left it, as on a real terminal. Only reset_all puts it back.
 struct RegisLayer {
     int w = 0, h = 0;
     std::vector<Pixel> px;                    // w * h: the pixels drawn (a of 255), others have a of 0
@@ -1267,14 +1268,17 @@ struct RegisState {
     bool erase = false;                       // W(E): what is drawn erases
     int colour = 7;                           // the colour of what is drawn: a number of the map
     Pixel map[16];                            // the colour map: the VT340's sixteen to start with
-    RegisState() { reset(); }
-    void reset() {
-        static const int vt340[16][3] = {{0, 0, 0}, {20, 20, 80}, {80, 13, 13}, {20, 80, 20}, {80, 20, 80}, {20, 80, 80}, {80, 80, 20}, {80, 80, 80},
-                                         {26, 26, 26}, {33, 33, 60}, {60, 26, 26}, {33, 60, 33}, {60, 33, 60}, {33, 60, 60}, {60, 60, 33}, {100, 100, 100}};
-        for (int i = 0; i < 16; i++) map[i] = Pixel{(uint8_t)(vt340[i][0] * 255 / 100), (uint8_t)(vt340[i][1] * 255 / 100), (uint8_t)(vt340[i][2] * 255 / 100), 255};
+    RegisState() { reset_all(); }
+    void reset() {                            // a string that starts over: the position, the write mode and the colour; not the colour map
         x = y = 0;
         erase = false;
         colour = 7;
+    }
+    void reset_all() {                        // everything, the colour map too (a terminal reset)
+        static const int vt340[16][3] = {{0, 0, 0}, {20, 20, 80}, {80, 13, 13}, {20, 80, 20}, {80, 20, 80}, {20, 80, 80}, {80, 80, 20}, {80, 80, 80},
+                                         {26, 26, 26}, {33, 33, 60}, {60, 26, 26}, {33, 60, 33}, {60, 33, 60}, {33, 60, 60}, {60, 60, 33}, {100, 100, 100}};
+        for (int i = 0; i < 16; i++) map[i] = Pixel{(uint8_t)(vt340[i][0] * 255 / 100), (uint8_t)(vt340[i][1] * 255 / 100), (uint8_t)(vt340[i][2] * 255 / 100), 255};
+        reset();
     }
 };
 

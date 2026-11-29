@@ -343,11 +343,20 @@ int main() {
         three.feed("P[30,30]", 3);
         three.feed("V[40,30]", 3);
         CHECK(!three.drawn(35, 30) && three.drawn(20, 15));
-        // the colour map is also put back by a string that starts over
-        Run mapback;
-        mapback.feed("S(M1(AH120L100S0))W(I1)P[0,0]V[1,0]");
-        mapback.feed("W(I1)P[0,2]V[1,2]", 1);
-        CHECK(mapback.at(0, 2).r < 100 && mapback.at(0, 0).r > 250);                   // entry 1 is blue again by default
+        // the colour map is kept by a string that starts over (a program sets it once and then starts every string with 1p)
+        Run mapkept;
+        mapkept.feed("S(M1(AH120L100S0))W(I1)P[0,0]V[1,0]");
+        mapkept.feed("W(I1)P[0,2]V[1,2]", 1);
+        mapkept.feed("P[0,4]V[1,4]", 1);                                                 // and the colour is the default again: 7, not 1
+        CHECK(mapkept.at(0, 2).r > 250 && mapkept.at(0, 0).r > 250);                    // entry 1 is still white
+        CHECK(mapkept.at(0, 4).a == 255 && mapkept.at(1, 4).a == 255);
+        Run mapall;
+        mapall.feed("S(M1(AH120L100S0))");
+        mapall.feed("W(I1)P[0,0]V[1,0]", 3);
+        CHECK(mapall.at(0, 0).r > 250);
+        mapall.state.reset_all();                                                        // a terminal reset puts the map back
+        mapall.feed("W(I1)P[0,2]V[1,2]", 0);
+        CHECK(mapall.at(0, 2).r < 100 && mapall.at(0, 2).b > 150);
     }
     // ---- S(E)
     {
@@ -455,8 +464,12 @@ int main() {
         CHECK(!l.erase_all);
         RegisState s;
         s.x = 5; s.erase = true; s.colour = 3;
+        s.map[1] = Pixel{1, 2, 3, 255};
         s.reset();
         CHECK(s.x == 0 && s.y == 0 && !s.erase && s.colour == 7);
+        CHECK(s.map[1].r == 1 && s.map[1].g == 2 && s.map[1].b == 3);                    // the map is not touched
+        s.reset_all();
+        CHECK(s.map[1].r != 1 && s.map[1].b > 150);
         CHECK(s.map[0].a == 255 && s.map[15].a == 255 && s.map[15].r == 255 && s.map[1].b > 150);
     }
 
@@ -545,6 +558,25 @@ int main() {
         CHECK(a > 1000 && b > 1000);
         CHECK(a_near >= a * 0.97 && b_near >= b * 0.97);
         CHECK(std::abs(a - b) < a * 0.15);
+    }
+    // ---- what vtpen writes the second time has no colour map (it was sent once): the colours must still be right
+    {
+        vtpen::Drawing first(100, 60), second(100, 60);
+        first.set_colour({255, 0, 0});  first.line({5, 5}, {90, 5});
+        first.set_colour({0, 255, 0});  first.line({5, 10}, {90, 10});
+        second.set_colour({255, 0, 0}); second.line({5, 20}, {90, 20});
+        second.set_colour({0, 255, 0}); second.line({5, 30}, {90, 30});
+        vtpen::RegisOptions opt;
+        opt.surface_width = 100; opt.surface_height = 60; opt.width = 100; opt.height = 60;
+        vtpen::Regis regis(opt);
+        const std::string one = regis.draw(first), two = regis.draw(second);
+        CHECK(one.find("S(M") != std::string::npos && two.find("S(M") == std::string::npos);       // the map came the first time only
+        auto data = [](const std::string& s) { return s.substr(s.find('p') + 1, s.rfind("\x1b\\") - s.find('p') - 1); };
+        Run r(100, 60);
+        r.feed(data(one), 1);
+        r.feed(data(two), 1);                                                                       // starts over with 1p, as vtpen's strings do
+        CHECK(near(r.at(50, 5), 255, 0, 0, 6) && near(r.at(50, 10), 0, 255, 0, 6));
+        CHECK(near(r.at(50, 20), 255, 0, 0, 6) && near(r.at(50, 30), 0, 255, 0, 6));
     }
 #endif
 
