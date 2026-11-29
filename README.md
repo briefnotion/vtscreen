@@ -34,6 +34,11 @@ runs it with `vtscreen::run(scene, argc, argv)`, which understands `--loop`, `--
   and switches the console to UTF-8 while the program runs. Windows Terminal is the best
   place to run it; it has been run there (smoothly, with the keys and resizing working).
   `VTSCREEN_FORCE_WINDOWS` selects the Windows branch on any system, for compile-checking only.
+- A program that passes keys on to another program (a terminal multiplexer) sets
+  `Display::raw_input` before `open()`: `next_key()` then gives every byte the terminal sends,
+  escape sequences and UTF-8 included, with Ctrl-C, Ctrl-Z, Ctrl-S and Ctrl-Q as keys. On
+  Windows the console input is put in virtual-terminal mode for it, so the bytes are the same
+  as on Linux. The tests in `tests/` also build with Visual C++: `tests\run_tests.bat`.
 
 ## Credit
 

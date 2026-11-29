@@ -1665,6 +1665,11 @@ public:
     bool hash_letters = false;    // how the letter inside a group is chosen
     int  fps = 30;                // the shimmer speed follows this
     bool quit_on_q = true;        // q (or Q) quits; a program that lets the person type text turns it off
+    // Every byte the terminal sends, as it sends it, for a program that passes keys on to another program (a terminal
+    // multiplexer, say): escape sequences for the arrow and function keys, the mouse and pastes, UTF-8, and Ctrl-C,
+    // Ctrl-Z, Ctrl-S and Ctrl-Q as keys rather than signals or flow control. Set it before open(). On Windows the
+    // console input is put in virtual-terminal mode, so it sends what a Unix terminal would.
+    bool raw_input = false;
 
     // pic_rows is the height of the pictures it will be given (Picture::init's R);
     // the status bar is one more row underneath, as in a Picture.
@@ -1819,7 +1824,10 @@ public:
         tty_in = GetConsoleMode(hin_, &mode) != 0;
         if (tty_in) {                          // have the console report a resized window too
             old_in_mode_ = mode;
-            SetConsoleMode(hin_, mode | ENABLE_WINDOW_INPUT);
+            if (raw_input)                     // keys as escape sequences, Ctrl-C a key, no line editing, no quick-edit selection
+                SetConsoleMode(hin_, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS);
+            else
+                SetConsoleMode(hin_, mode | ENABLE_WINDOW_INPUT);
         }
         term_size(term_cols_, term_rows_);
         std::signal(SIGINT, on_sigint);
@@ -1845,6 +1853,10 @@ public:
         if (tty_in) {
             termios raw = old_tio;
             raw.c_lflag &= ~(ICANON | ECHO);
+            if (raw_input) {                   // no signals, no flow control, no translation of Enter
+                raw.c_lflag &= ~(tcflag_t)(ISIG | IEXTEN);
+                raw.c_iflag &= ~(tcflag_t)(IXON | ICRNL | INLCR | IGNCR | BRKINT | ISTRIP | INPCK);
+            }
             raw.c_cc[VMIN] = 0;
             raw.c_cc[VTIME] = 0;
             tcsetattr(STDIN_FILENO, TCSADRAIN, &raw);
@@ -1989,6 +2001,7 @@ private:
     DWORD old_out_mode_ = 0, old_in_mode_ = 0;
     UINT old_cp_ = 0;
     bool out_console_ = false;
+    wchar_t high_ = 0;                            // raw_input: the first half of a character beyond U+FFFF
 
     // the console window's size now; false if it cannot be asked
     bool term_size(int& c, int& r) const {
@@ -2011,6 +2024,20 @@ private:
                 if (rec[i].EventType == WINDOW_BUFFER_SIZE_EVENT) { g_resized = 1; continue; }
                 if (rec[i].EventType != KEY_EVENT || !rec[i].Event.KeyEvent.bKeyDown) continue;
                 wchar_t w = rec[i].Event.KeyEvent.uChar.UnicodeChar;
+                if (raw_input) {                // everything, as UTF-8 (a character beyond U+FFFF comes in two halves)
+                    if (w == 0) continue;
+                    for (WORD n = 0; n < std::max<WORD>(rec[i].Event.KeyEvent.wRepeatCount, 1); n++) {
+                        if (w >= 0xD800 && w < 0xDC00) { high_ = w; continue; }
+                        if (w >= 0xDC00 && w < 0xE000) {
+                            if (high_) detail::append_utf8(keys_, 0x10000 + (((char32_t)high_ - 0xD800) << 10) + ((char32_t)w - 0xDC00));
+                            high_ = 0;
+                            continue;
+                        }
+                        high_ = 0;
+                        detail::append_utf8(keys_, (char32_t)w);
+                    }
+                    continue;
+                }
                 if (w <= 0 || w >= 128) continue;
                 char c = (char)w;
                 if (quit_on_q && (c == 'q' || c == 'Q')) g_stop = 1;
